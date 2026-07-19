@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createFindToolDefinition } from "../../../src/core/tools/find.ts";
 
 /**
- * Regression test for find returning no results for path-containing glob
- * patterns on Windows.
+ * Regression test for https://github.com/earendil-works/pi/issues/6817
+ *
+ * find returned no results for path-containing glob patterns on Windows.
  *
  * fd compiles --glob patterns with forward-slash separators but matches them
  * against OS-native absolute paths in --full-path mode, so patterns like
