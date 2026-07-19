@@ -2,6 +2,7 @@ import { createInterface } from "node:readline";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Text } from "@earendil-works/pi-tui";
 import { spawn } from "child_process";
+import { Minimatch } from "minimatch";
 import path from "path";
 import { type Static, Type } from "typebox";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.ts";
@@ -15,6 +16,47 @@ import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } fr
 
 function toPosixPath(value: string): string {
 	return value.split(path.sep).join("/");
+}
+
+/**
+ * fd compiles --glob patterns with forward-slash separators but matches them
+ * against OS-native paths, so in --full-path mode a path-containing pattern
+ * like 'src/**' + '/*.ts' never matches the backslash-separated candidates on
+ * Windows (https://github.com/sharkdp/fd/issues/1227). On Windows, fd only
+ * enumerates entries (keeping its ignore/gitignore semantics) and the pattern
+ * is matched here against posix-style paths instead.
+ */
+interface LocalPatternFilter {
+	/** Basename glob handed to fd to cheaply pre-filter candidates. */
+	fdPattern: string;
+	/** True when the pattern only matches directories (trailing slash). */
+	matches: (relativePosixPath: string, absolutePosixPath: string) => boolean;
+}
+
+function createLocalPatternFilter(pattern: string): LocalPatternFilter {
+	// Backslashes in patterns on Windows are path separators, not glob escapes.
+	const normalized = pattern.replace(/\\/g, "/");
+	const dirOnly = /\/+$/.test(normalized) && normalized !== "/";
+	const trimmed = normalized.replace(/\/+$/, "") || "/";
+	// Mirror the full-path prefix rule used for fd on other platforms: a
+	// relative path pattern may match anywhere below the search root.
+	const anchored = /^([A-Za-z]:)?\//.test(trimmed);
+	const needsPrefix = !anchored && !trimmed.startsWith("**/") && trimmed !== "**";
+	const matcher = new Minimatch(needsPrefix ? `**/${trimmed}` : trimmed, { dot: true });
+
+	const segments = trimmed.split("/").filter(Boolean);
+	const lastSegment = segments[segments.length - 1];
+	const fdPattern = !lastSegment || lastSegment.includes("**") || anchored ? "*" : lastSegment;
+
+	return {
+		fdPattern,
+		matches: (relativePosixPath, absolutePosixPath) => {
+			const isDir = relativePosixPath.endsWith("/");
+			if (dirOnly && !isDir) return false;
+			const candidate = anchored ? absolutePosixPath : relativePosixPath;
+			return matcher.match(candidate.replace(/\/+$/, ""));
+		},
+	};
 }
 
 const findSchema = Type.Object({
@@ -238,16 +280,27 @@ export function createFindToolDefinition(
 							current = parent;
 						}
 						if (!insideGitRepo) args.push("--no-require-git");
-						args.push("--max-results", String(effectiveLimit));
 
 						// fd --glob matches against the basename unless --full-path is set; in --full-path
 						// mode it matches against the absolute candidate path, so a path-containing
 						// pattern like 'src/**/*.spec.ts' needs a leading '**/' to match anything.
+						// fd's full-path matching compares forward-slash glob separators against
+						// native separators, so on Windows path patterns are matched locally and fd
+						// only enumerates candidates (see createLocalPatternFilter).
+						const hasPathSeparator =
+							pattern.includes("/") || (process.platform === "win32" && pattern.includes("\\"));
+						const localFilter =
+							process.platform === "win32" && hasPathSeparator ? createLocalPatternFilter(pattern) : undefined;
 						let effectivePattern = pattern;
-						if (pattern.includes("/")) {
-							args.push("--full-path");
-							if (!pattern.startsWith("/") && !pattern.startsWith("**/") && pattern !== "**") {
-								effectivePattern = `**/${pattern}`;
+						if (localFilter) {
+							effectivePattern = localFilter.fdPattern;
+						} else {
+							args.push("--max-results", String(effectiveLimit));
+							if (hasPathSeparator) {
+								args.push("--full-path");
+								if (!pattern.startsWith("/") && !pattern.startsWith("**/") && pattern !== "**") {
+									effectivePattern = `**/${pattern}`;
+								}
 							}
 						}
 						args.push("--", effectivePattern, searchPath);
@@ -256,6 +309,7 @@ export function createFindToolDefinition(
 						const rl = createInterface({ input: child.stdout });
 						let stderr = "";
 						const lines: string[] = [];
+						const relativized: string[] = [];
 
 						stopChild = () => {
 							if (!child.killed) {
@@ -271,8 +325,28 @@ export function createFindToolDefinition(
 							stderr += chunk.toString();
 						});
 
+						const relativizeForFilter = (rawLine: string): { relative: string; absolute: string } | null => {
+							const line = rawLine.replace(/\r$/, "").trim();
+							if (!line) return null;
+							const hadTrailingSlash = line.endsWith("/") || line.endsWith("\\");
+							const stripped = hadTrailingSlash ? line.slice(0, -1) : line;
+							const suffix = hadTrailingSlash ? "/" : "";
+							return {
+								relative: toPosixPath(path.relative(searchPath, stripped)) + suffix,
+								absolute: toPosixPath(stripped) + suffix,
+							};
+						};
+
 						rl.on("line", (line) => {
-							lines.push(line);
+							if (!localFilter) {
+								lines.push(line);
+								return;
+							}
+							if (relativized.length >= effectiveLimit) return;
+							const candidate = relativizeForFilter(line);
+							if (!candidate || !localFilter.matches(candidate.relative, candidate.absolute)) return;
+							relativized.push(candidate.relative);
+							if (relativized.length >= effectiveLimit) stopChild?.();
 						});
 
 						child.on("error", (error) => {
@@ -286,15 +360,14 @@ export function createFindToolDefinition(
 								settle(() => reject(new Error("Operation aborted")));
 								return;
 							}
-							const output = lines.join("\n");
-							if (code !== 0) {
-								const errorMsg = stderr.trim() || `fd exited with code ${code}`;
-								if (!output) {
-									settle(() => reject(new Error(errorMsg)));
-									return;
-								}
+							const hasResults = localFilter ? relativized.length > 0 : lines.length > 0;
+							// A non-zero exit is expected when the child was stopped after
+							// reaching the local result limit.
+							if (code !== 0 && !hasResults) {
+								settle(() => reject(new Error(stderr.trim() || `fd exited with code ${code}`)));
+								return;
 							}
-							if (!output) {
+							if (!hasResults) {
 								settle(() =>
 									resolve({
 										content: [{ type: "text", text: "No files found matching pattern" }],
@@ -304,7 +377,6 @@ export function createFindToolDefinition(
 								return;
 							}
 
-							const relativized: string[] = [];
 							for (const rawLine of lines) {
 								const line = rawLine.replace(/\r$/, "").trim();
 								if (!line) continue;
