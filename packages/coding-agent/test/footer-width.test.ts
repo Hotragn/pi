@@ -1,3 +1,4 @@
+import { join, resolve, sep } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
@@ -108,6 +109,14 @@ describe("formatCwdForFooter", () => {
 	it("abbreviates the home directory and descendants", () => {
 		expect(formatCwdForFooter("/home/user", "/home/user")).toBe("~");
 		expect(formatCwdForFooter("/home/user/project", "/home/user")).toBe("~/project");
+	});
+
+	it("renders the home-relative path with forward slashes on any platform", () => {
+		// Build home and cwd with the platform's own separator so the test is
+		// meaningful on Windows, where relative() yields backslash separators.
+		const home = resolve(sep === "\\" ? "C:\\Users\\me" : "/home/me");
+		const cwd = join(home, "project", "sub");
+		expect(formatCwdForFooter(cwd, home)).toBe("~/project/sub");
 	});
 });
 

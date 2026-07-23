@@ -40,7 +40,11 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 		(relativeToHome !== ".." && !relativeToHome.startsWith(`..${sep}`) && !isAbsolute(relativeToHome));
 
 	if (!isInsideHome) return cwd;
-	return relativeToHome === "" ? "~" : `~${sep}${relativeToHome}`;
+	// Display the home-relative path with forward slashes, matching how pi
+	// renders paths everywhere else (find, grep, ls, package listings). On
+	// Windows `relative()` returns backslash separators, which would otherwise
+	// surface as `~\project` in the footer.
+	return relativeToHome === "" ? "~" : `~/${relativeToHome.split(sep).join("/")}`;
 }
 
 /**
